@@ -1,0 +1,1493 @@
+openapi: 3.1.0
+info:
+  title: Orbit API
+  version: 1.0.0
+  summary: Collect, organise and present activity from independent applications.
+  description: |
+    Orbit's REST API has two audiences:
+
+    * **Integrated applications** send events with an **application key**
+      (`POST /events`, `/events/batch`, `/webhooks`).
+    * **The Orbit UI and its users** manage applications and read activity,
+      health, analytics and reports with a **session** (signed-in user).
+
+    All bodies are JSON. Every error has the same shape (`Error`), and every
+    response carries an `X-Request-Id` header that also appears in Orbit's logs.
+
+    Orbit only observes: no endpoint triggers or changes anything inside a
+    connected application.
+  license:
+    name: Proprietary
+    identifier: LicenseRef-Proprietary
+servers:
+  - url: http://localhost:8080/api/v1
+    description: Local development (docker compose or go run)
+
+tags:
+  - name: Ingestion
+    description: Send events to Orbit. Authenticated with an application key.
+  - name: Applications
+    description: Register and manage integrated applications and their keys.
+  - name: Activity
+    description: The unified feed of application activity.
+  - name: Integrations
+    description: Integration activity (delivery and connection) and health.
+  - name: Analytics
+    description: Aggregates over application and integration activity.
+  - name: Reports
+    description: "The Report Center: references to reports published by applications."
+  - name: Account
+    description: Sign-up, sign-in and session.
+  - name: Settings
+    description: Audit log and demonstration data.
+
+paths:
+  # ------------------------------------------------------------------ ingestion
+  /events:
+    post:
+      tags: [Ingestion]
+      operationId: ingestEvent
+      summary: Send one event
+      description: |
+        Validates one envelope and stores it. Sending an event whose `id` was
+        already stored for this application is safe: nothing changes and the
+        response is `200` with `status: duplicate`. Retries must reuse the id.
+
+        Rejected deliveries (401 with a known key, 413, 422, 429) are recorded
+        as integration activity for the application.
+      security:
+        - ingestionKey: []
+        - ingestionKeyHeader: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          description: Used as the event id when the envelope has no `id`.
+          schema: { type: string, maxLength: 200 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EventEnvelope" }
+            examples:
+              full: { $ref: "#/components/examples/FullEnvelope" }
+              minimal:
+                summary: Only the required attribute
+                value: { event_type: job.completed }
+      responses:
+        "202":
+          description: Accepted and stored.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IngestResult" }
+              example: { status: accepted, id: 3f1c2a9e-7a51-4a5e-9d1c-2b9e0f6a1c33, event_id: evt-001, received_at: "2026-12-18T10:00:02Z" }
+        "200":
+          description: Duplicate. An event with this id is already stored; nothing changed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IngestResult" }
+              example: { status: duplicate, id: 3f1c2a9e-7a51-4a5e-9d1c-2b9e0f6a1c33, event_id: evt-001, received_at: "2026-12-18T10:05:00Z" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/InvalidKey" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidEnvelope" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /events/batch:
+    post:
+      tags: [Ingestion]
+      operationId: ingestBatch
+      summary: Send up to 100 events
+      description: |
+        Each event is validated on its own: valid events are stored even when
+        others in the same batch are rejected. The response lists the result
+        of every event, in request order. The body may also be a bare JSON
+        array of envelopes.
+      security:
+        - ingestionKey: []
+        - ingestionKeyHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: "#/components/schemas/BatchRequest"
+                - type: array
+                  minItems: 1
+                  maxItems: 100
+                  items: { $ref: "#/components/schemas/EventEnvelope" }
+            example:
+              events:
+                - { id: evt-002, event_type: test_suite.completed, outcome: { status: passed } }
+                - { id: evt-003, event_type: fault.injected, subject: { type: experiment, id: exp-002 } }
+      responses:
+        "200":
+          description: Per-event results.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BatchResult" }
+        "401": { $ref: "#/components/responses/InvalidKey" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422":
+          description: The body is not a batch, is empty, or holds more than the maximum number of events.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /webhooks:
+    post:
+      tags: [Ingestion]
+      operationId: ingestWebhook
+      summary: Send any JSON body as an event
+      description: |
+        For senders that cannot produce an Orbit envelope. A body with an
+        `event_type` attribute is treated as an envelope. Any other JSON body
+        is wrapped: it becomes the `payload`, the event type comes from
+        `X-Orbit-Event-Type` (or `?event_type=`, default `webhook.received`),
+        and the id from `X-Orbit-Event-Id` or `Idempotency-Key`. Without an
+        id, identical bodies are deduplicated as one event.
+
+        The key may be passed as `?key=` for senders that cannot set headers.
+      security:
+        - ingestionKey: []
+        - ingestionKeyHeader: []
+        - ingestionKeyQuery: []
+      parameters:
+        - { name: X-Orbit-Event-Type, in: header, schema: { type: string } }
+        - { name: X-Orbit-Event-Id, in: header, schema: { type: string } }
+        - { name: Idempotency-Key, in: header, schema: { type: string } }
+        - { name: X-Orbit-Summary, in: header, schema: { type: string } }
+        - { name: event_type, in: query, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {}
+            example: { service: checkout, status: ok }
+      responses:
+        "202":
+          description: Accepted and stored.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IngestResult" }
+        "200":
+          description: Duplicate.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IngestResult" }
+        "401": { $ref: "#/components/responses/InvalidKey" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidEnvelope" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  # --------------------------------------------------------------- applications
+  /applications:
+    get:
+      tags: [Applications]
+      operationId: listApplications
+      summary: List applications
+      security: [{ session: [] }]
+      responses:
+        "200":
+          description: All applications of the workspace.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/Application" } }
+        "401": { $ref: "#/components/responses/SignInRequired" }
+    post:
+      tags: [Applications]
+      operationId: createApplication
+      summary: Register an application
+      description: |
+        Creates the application and its first ingestion key. The key is in
+        this response only; Orbit stores a hash and cannot show it again.
+      security: [{ session: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ApplicationCreate" }
+      responses:
+        "201":
+          description: Registered.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, credential]
+                properties:
+                  data: { $ref: "#/components/schemas/Application" }
+                  credential: { $ref: "#/components/schemas/IssuedCredential" }
+        "401": { $ref: "#/components/responses/SignInRequired" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /applications/{id}:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    get:
+      tags: [Applications]
+      operationId: getApplication
+      summary: Get an application
+      security: [{ session: [] }]
+      responses:
+        "200":
+          description: The application.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties: { data: { $ref: "#/components/schemas/Application" } }
+        "401": { $ref: "#/components/responses/SignInRequired" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [Applications]
+      operationId: updateApplication
+      summary: Edit an application
+      description: Only the attributes present are changed. The identifier (`slug`) cannot be changed.
+      security: [{ session: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ApplicationUpdate" }
+      responses:
+        "200":
+          description: The updated application.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties: { data: { $ref: "#/components/schemas/Application" } }
+        "401": { $ref: "#/components/responses/SignInRequired" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+    delete:
+      tags: [Applications]
+      operationId: deleteApplication
+      summary: Delete an application
+      description: Permanently deletes the application, its keys, events, integration log and reports. The audit log keeps a record.
+      security: [{ session: [] }]
+      responses:
+        "204": { description: Deleted. }
+        "401": { $ref: "#/components/responses/SignInRequired" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /applications/{id}/credentials:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    get:
+      tags: [Applications]
+      operationId: listCredentials
+      summary: List ingestion keys
+      description: Active and revoked keys, newest first. Secrets are never returned.
+      security: [{ session: [] }]
+      responses:
+        "200":
+          description: Keys.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/Credential" } }
+        "401": { $ref: "#/components/responses/SignInRequired" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    post:
+      tags: [Applications]
+      operationId: regenerateCredential
+      summary: Regenerate the ingestion key
+      description: |
+        Revokes every active key and issues a new one, returned once. On a
+        disconnected application this also reconnects it.
+      security: [{ session: [] }]
+      responses:
+        "200":
+          description: The new key.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, credential]
+                properties:
+                  data: { $ref: "#/components/schemas/Application" }
+                  credential: { $ref: "#/components/schemas/IssuedCredential" }
+        "401": { $ref: "#/components/responses/SignInRequired" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /applications/{id}/disconnect:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    post:
+      tags: [Applications]
+      operationId: disconnectApplication
+      summary: Disconnect an application
+      description: Revokes every key, so new events are refused. History is kept. Reconnect by regenerating the key.
+      security: [{ session: [] }]
+      responses:
+        "200":
+          description: The disconnected application.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties: { data: { $ref: "#/components/schemas/Application" } }
+        "401": { $ref: "#/components/responses/SignInRequired" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: Already disconnected.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  # ------------------------------------------------------------------- activity
+  /activities:
+    get:
+      tags: [Activity]
+      operationId: listActivities
+      summary: The activity feed
+      description: |
+        Application activity from every application, ordered by `occurred_at`
+        (newest first). List filters may repeat or be comma separated.
+        Page with `next_cursor`.
+      security: [{ session: [] }]
+      parameters:
+        - $ref: "#/components/parameters/ApplicationFilter"
+        - { name: category, in: query, schema: { type: string }, description: "Category, e.g. `experiment`." }
+        - { name: event_type, in: query, schema: { type: string }, description: "Exact event type." }
+        - name: outcome
+          in: query
+          description: Outcome class; `none` matches events without an outcome.
+          schema: { type: string, examples: ["failure", "success,neutral", "none"] }
+        - { name: from, in: query, schema: { type: string, format: date-time }, description: "occurred_at ≥ from" }
+        - { name: to, in: query, schema: { type: string, format: date-time }, description: "occurred_at < to" }
+        - name: q
+          in: query
+          description: Keyword search over event type, summary and subject (word prefixes), or an exact event id / subject id.
+          schema: { type: string, maxLength: 200 }
+        - { name: subject_id, in: query, schema: { type: string }, description: "Events about this related resource." }
+        - $ref: "#/components/parameters/Demo"
+        - { name: cursor, in: query, schema: { type: string }, description: "`next_cursor` of the previous page." }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      responses:
+        "200":
+          description: One page of activity.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, next_cursor]
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/Activity" } }
+                  next_cursor: { type: [string, "null"], description: "Null on the last page." }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/SignInRequired" }
+
+  /activities/facets:
+    get:
+      tags: [Activity]
+      operationId: activityFacets
+      summary: Values available for the feed filters
+      security: [{ session: [] }]
+      responses:
+        "200":
+          description: Categories, event types and outcome classes with counts.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [categories, event_types, outcomes]
+                properties:
+                  categories: { type: array, items: { $ref: "#/components/schemas/Facet" } }
+                  event_types: { type: array, items: { $ref: "#/components/schemas/Facet" } }
+                  outcomes: { type: array, items: { $ref: "#/components/schemas/Facet" } }
+        "401": { $ref: "#/components/responses/SignInRequired" }
+
+  /activities/{id}:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    get:
+      tags: [Activity]
+      operationId: getActivity
+      summary: One activity with its original envelope
+      security: [{ session: [] }]
+      responses:
+        "200":
+          description: The activity, other activity about the same resource, and reports registered from it.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, related, reports]
+                properties:
+                  data: { $ref: "#/components/schemas/ActivityDetail" }
+                  related: { type: array, items: { $ref: "#/components/schemas/Activity" }, maxItems: 10 }
+                  reports:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, title, url]
+                      properties:
+                        id: { type: string, format: uuid }
+                        title: { type: string }
+                        url: { type: string, format: uri }
+        "401": { $ref: "#/components/responses/SignInRequired" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # --------------------------------------------------------------- integrations
+  /integrations:
+    get:
+      tags: [Integrations]
+      operationId: listIntegrations
+      summary: Health of every integration
+      security: [{ session: [] }]
+      responses:
+        "200":
+          description: Health per application and a count per status.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, summary]
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/Health" } }
+                  summary:
+                    type: object
+                    additionalProperties: { type: integer }
+                    example: { healthy: 4, degraded: 1, failing: 0, idle: 0, awaiting: 0, disconnected: 0 }
+        "401": { $ref: "#/components/responses/SignInRequired" }
+
+  /integrations/activities:
+    get:
+      tags: [Integrations]
+      operationId: listAllIntegrationActivities
+      summary: Integration log of the workspace
+      security: [{ session: [] }]
+      parameters:
+        - $ref: "#/components/parameters/Severity"
+        - $ref: "#/components/parameters/LogType"
+        - $ref: "#/components/parameters/Before"
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      responses:
+        "200": { $ref: "#/components/responses/LogPage" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/SignInRequired" }
+
+  /integrations/{id}/health:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    get:
+      tags: [Integrations]
+      operationId: getIntegrationHealth
+      summary: Health and ingestion trend of one integration
+      security: [{ session: [] }]
+      parameters:
+        - $ref: "#/components/parameters/RangeDay"
+      responses:
+        "200":
+          description: Health, accepted vs rejected deliveries per bucket, and the range used.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, trend, range]
+                properties:
+                  data: { $ref: "#/components/schemas/Health" }
+                  trend: { type: array, items: { $ref: "#/components/schemas/IngestPoint" } }
+                  range: { $ref: "#/components/schemas/Range" }
+        "401": { $ref: "#/components/responses/SignInRequired" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /integrations/{id}/activities:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    get:
+      tags: [Integrations]
+      operationId: listIntegrationActivities
+      summary: Integration log of one application
+      security: [{ session: [] }]
+      parameters:
+        - $ref: "#/components/parameters/Severity"
+        - $ref: "#/components/parameters/LogType"
+        - $ref: "#/components/parameters/Before"
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      responses:
+        "200": { $ref: "#/components/responses/LogPage" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/SignInRequired" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # ------------------------------------------------------------------ analytics
+  /analytics/overview:
+    get:
+      tags: [Analytics]
+      operationId: analyticsOverview
+      summary: Dashboard overview
+      security: [{ session: [] }]
+      parameters:
+        - $ref: "#/components/parameters/RangeWeek"
+        - $ref: "#/components/parameters/AnalyticsApplication"
+        - $ref: "#/components/parameters/Demo"
+      responses:
+        "200":
+          description: Overview figures.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Overview" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/SignInRequired" }
+
+  /analytics/activity:
+    get:
+      tags: [Analytics]
+      operationId: analyticsActivity
+      summary: Activity trends and distributions
+      security: [{ session: [] }]
+      parameters:
+        - $ref: "#/components/parameters/RangeWeek"
+        - $ref: "#/components/parameters/AnalyticsApplication"
+        - $ref: "#/components/parameters/Demo"
+      responses:
+        "200":
+          description: Trends and distributions.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ActivityAnalytics" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/SignInRequired" }
+
+  /analytics/applications:
+    get:
+      tags: [Analytics]
+      operationId: analyticsApplications
+      summary: Statistics per application
+      security: [{ session: [] }]
+      parameters:
+        - $ref: "#/components/parameters/RangeWeek"
+        - $ref: "#/components/parameters/AnalyticsApplication"
+        - $ref: "#/components/parameters/Demo"
+      responses:
+        "200":
+          description: One row per application, most active first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [range, data]
+                properties:
+                  range: { $ref: "#/components/schemas/Range" }
+                  data: { type: array, items: { $ref: "#/components/schemas/AppStat" } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/SignInRequired" }
+
+  # -------------------------------------------------------------------- reports
+  /reports:
+    get:
+      tags: [Reports]
+      operationId: listReports
+      summary: List reports
+      description: Reports are registered by events that carry a link with `rel` `report`.
+      security: [{ session: [] }]
+      parameters:
+        - $ref: "#/components/parameters/AnalyticsApplication"
+        - { name: category, in: query, schema: { type: string } }
+        - { name: q, in: query, schema: { type: string }, description: "Substring of title or description." }
+        - $ref: "#/components/parameters/Demo"
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
+      responses:
+        "200":
+          description: Reports, newest first, and the categories in use.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, categories]
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/Report" } }
+                  categories: { type: array, items: { type: string } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/SignInRequired" }
+
+  /reports/{id}:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    get:
+      tags: [Reports]
+      operationId: getReport
+      summary: Get a report
+      security: [{ session: [] }]
+      responses:
+        "200":
+          description: The report.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties: { data: { $ref: "#/components/schemas/Report" } }
+        "401": { $ref: "#/components/responses/SignInRequired" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # -------------------------------------------------------------------- account
+  /config:
+    get:
+      tags: [Account]
+      operationId: getPublicConfig
+      summary: Public instance settings
+      security: []
+      responses:
+        "200":
+          description: Settings the UI needs before sign-in.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PublicConfig" }
+
+  /auth/register:
+    post:
+      tags: [Account]
+      operationId: register
+      summary: Create an account and workspace
+      description: Signs the new user in (sets the session cookie). Disabled when `ORBIT_ALLOW_SIGNUP=false`. Rate limited per client IP.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email, password]
+              additionalProperties: false
+              properties:
+                name: { type: string, maxLength: 100 }
+                email: { type: string, format: email }
+                password: { type: string, minLength: 10, maxLength: 72 }
+                workspace_name: { type: string, maxLength: 100 }
+      responses:
+        "201":
+          description: Account created; session cookie set.
+          headers: { Set-Cookie: { $ref: "#/components/headers/SessionCookie" } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [user]
+                properties: { user: { $ref: "#/components/schemas/User" } }
+        "403":
+          description: Sign-up is disabled.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /auth/login:
+    post:
+      tags: [Account]
+      operationId: login
+      summary: Sign in
+      description: Rate limited per client IP.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              additionalProperties: false
+              properties:
+                email: { type: string, format: email }
+                password: { type: string }
+      responses:
+        "200":
+          description: Signed in; session cookie set.
+          headers: { Set-Cookie: { $ref: "#/components/headers/SessionCookie" } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [user]
+                properties: { user: { $ref: "#/components/schemas/User" } }
+        "401":
+          description: Invalid email or password.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /auth/logout:
+    post:
+      tags: [Account]
+      operationId: logout
+      summary: Sign out
+      security: []
+      responses:
+        "204": { description: Session ended and cookie cleared. }
+
+  /auth/me:
+    get:
+      tags: [Account]
+      operationId: me
+      summary: The signed-in user
+      security: [{ session: [] }]
+      responses:
+        "200":
+          description: Current user.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [user]
+                properties: { user: { $ref: "#/components/schemas/User" } }
+        "401": { $ref: "#/components/responses/SignInRequired" }
+
+  # ------------------------------------------------------------------- settings
+  /audit-logs:
+    get:
+      tags: [Settings]
+      operationId: listAuditLogs
+      summary: Audit log
+      description: Changes to applications, keys and workspace data, newest first.
+      security: [{ session: [] }]
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
+      responses:
+        "200":
+          description: Entries.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/AuditLog" } }
+        "401": { $ref: "#/components/responses/SignInRequired" }
+
+  /demo:
+    get:
+      tags: [Settings]
+      operationId: getDemoStatus
+      summary: Is demonstration data loaded?
+      security: [{ session: [] }]
+      responses:
+        "200":
+          description: Demo data status.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DemoStatus" }
+        "401": { $ref: "#/components/responses/SignInRequired" }
+    post:
+      tags: [Settings]
+      operationId: loadDemo
+      summary: Load demonstration data
+      description: Creates five sample applications with three weeks of activity, all flagged `is_demo`.
+      security: [{ session: [] }]
+      responses:
+        "201":
+          description: Loaded.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [present, events]
+                properties:
+                  present: { type: boolean, const: true }
+                  events: { type: integer }
+        "401": { $ref: "#/components/responses/SignInRequired" }
+        "409":
+          description: Already loaded.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    delete:
+      tags: [Settings]
+      operationId: removeDemo
+      summary: Remove demonstration data
+      description: Deletes every demo application with its events, integration log and reports. Real data is not touched.
+      security: [{ session: [] }]
+      responses:
+        "204": { description: Removed. }
+        "401": { $ref: "#/components/responses/SignInRequired" }
+
+components:
+  securitySchemes:
+    ingestionKey:
+      type: http
+      scheme: bearer
+      bearerFormat: orb_<key id>_<secret>
+      description: "Application key, as `Authorization: Bearer orb_…`. Shown once when generated; only a hash is stored."
+    ingestionKeyHeader:
+      type: apiKey
+      in: header
+      name: X-Orbit-Key
+      description: The same application key in the `X-Orbit-Key` header.
+    ingestionKeyQuery:
+      type: apiKey
+      in: query
+      name: key
+      description: Webhooks only, for senders that cannot set headers.
+    session:
+      type: apiKey
+      in: cookie
+      name: orbit_session
+      description: HttpOnly, SameSite=Strict session cookie set by `/auth/login` or `/auth/register`.
+
+  headers:
+    SessionCookie:
+      description: "`orbit_session=…; Path=/; HttpOnly; SameSite=Strict` (and `Secure` when configured)."
+      schema: { type: string }
+
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    ApplicationFilter:
+      name: application
+      in: query
+      description: Application id(s), comma separated.
+      schema: { type: string }
+    AnalyticsApplication:
+      name: application
+      in: query
+      description: Limit to one application id.
+      schema: { type: string, format: uuid }
+    Demo:
+      name: demo
+      in: query
+      description: Demonstration data — `include` (default), `exclude`, or `only`.
+      schema: { type: string, enum: [include, exclude, only], default: include }
+    RangeWeek:
+      name: range
+      in: query
+      description: Window and bucket size — 24h (hourly), 7d (6-hourly), 30d and 90d (daily).
+      schema: { type: string, enum: ["24h", "7d", "30d", "90d"], default: "7d" }
+    RangeDay:
+      name: range
+      in: query
+      description: Window and bucket size — 24h (hourly), 7d (6-hourly), 30d and 90d (daily).
+      schema: { type: string, enum: ["24h", "7d", "30d", "90d"], default: "24h" }
+    Severity:
+      name: severity
+      in: query
+      description: Comma-separated severities.
+      schema: { type: string, examples: ["error", "warning,error"] }
+    LogType:
+      name: type
+      in: query
+      description: Comma-separated integration event types.
+      schema: { type: string, examples: ["ingestion.rejected,ingestion.auth_failed"] }
+    Before:
+      name: before
+      in: query
+      description: Paging — the `next_before` of the previous page.
+      schema: { type: string, format: date-time }
+
+  responses:
+    BadRequest:
+      description: Malformed request (bad JSON, unknown attribute, bad query parameter).
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    SignInRequired:
+      description: No valid session.
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    NotFound:
+      description: Not found in this workspace.
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    ValidationFailed:
+      description: One or more fields are invalid; `details` lists them.
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    InvalidKey:
+      description: Missing, malformed, wrong or revoked application key.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { error: { code: unauthorized, message: "invalid ingestion key: key was revoked" }, request_id: 9c1d2e3f4a5b6c7d }
+    TooLarge:
+      description: Body larger than the limit (256 KiB per event, 4 MiB per batch by default).
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    UnsupportedMediaType:
+      description: Content-Type is not `application/json`.
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    InvalidEnvelope:
+      description: The envelope is invalid; `details` lists every problem field.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example:
+            error:
+              code: validation_failed
+              message: request validation failed
+              details:
+                - { field: event_type, message: "event_type is required, e.g. \"experiment.completed\"" }
+                - { field: occurred_at, message: "occurred_at must be an RFC 3339 timestamp (e.g. 2026-12-18T10:00:00Z) or unix time" }
+            request_id: 9c1d2e3f4a5b6c7d
+    RateLimited:
+      description: Too many requests. Retry after `details.retry_after_ms` (ingestion) or a minute (sign-in).
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    LogPage:
+      description: One page of integration activity, newest first.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [data, next_before]
+            properties:
+              data: { type: array, items: { $ref: "#/components/schemas/LogEntry" } }
+              next_before: { type: [string, "null"], format: date-time }
+
+  examples:
+    FullEnvelope:
+      summary: Every common attribute
+      value:
+        id: evt-001
+        source: entropy
+        event_type: experiment.completed
+        schema_version: "1.0"
+        occurred_at: "2026-12-18T10:00:00Z"
+        subject: { type: experiment, id: exp-001, name: Redis outage on checkout-api }
+        outcome: { status: failed, duration_ms: 134000 }
+        summary: Redis outage experiment failed
+        metadata: { environment: staging }
+        payload: { steady_state_held: false }
+        links:
+          - { rel: report, href: "https://entropy.example.com/runs/run-9237", title: Experiment failure analysis }
+
+  schemas:
+    Error:
+      type: object
+      required: [error, request_id]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              description: Stable machine-readable code.
+              examples: [validation_failed, unauthorized, not_found, rate_limited, payload_too_large, conflict, bad_request]
+            message: { type: string }
+            details:
+              description: Field errors for `validation_failed`, or extra data such as `retry_after_ms`.
+              oneOf:
+                - type: array
+                  items: { $ref: "#/components/schemas/FieldError" }
+                - type: object
+        request_id: { type: string }
+
+    FieldError:
+      type: object
+      required: [field, message]
+      properties:
+        field: { type: string, description: "Attribute path, e.g. `links[0].href`. Empty for the whole body." }
+        message: { type: string }
+
+    EventEnvelope:
+      type: object
+      description: |
+        The universal event envelope. Only `event_type` is required. Unknown
+        attributes are allowed and kept: the whole envelope is stored byte for
+        byte. `received_at` is always set by Orbit; a value sent here is kept
+        in the original envelope but not used.
+      required: [event_type]
+      additionalProperties: true
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: Deduplication key, unique per application. If omitted, the `Idempotency-Key` header is used, else a hash of the body.
+        source:
+          type: string
+          description: Optional. When present it must equal the identifier of the application that owns the key.
+        event_type:
+          type: string
+          maxLength: 128
+          pattern: "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*$"
+          examples: [experiment.completed, job.failed, push]
+        category:
+          type: string
+          pattern: "^[a-z0-9_-]{1,64}$"
+          description: Defaults to the first segment of `event_type`, lower-cased.
+        schema_version:
+          type: string
+          maxLength: 20
+          default: "1.0"
+        occurred_at:
+          description: When it happened. RFC 3339, or unix time in seconds or milliseconds. Defaults to the time Orbit received it. At most 24 hours in the future.
+          oneOf:
+            - { type: string, format: date-time }
+            - { type: number }
+        subject: { $ref: "#/components/schemas/Subject" }
+        outcome:
+          description: An object, or the status as a bare string.
+          oneOf:
+            - $ref: "#/components/schemas/Outcome"
+            - { type: string, maxLength: 64 }
+        summary: { type: string, maxLength: 1000 }
+        description: { type: string, maxLength: 1000, description: "Alias of `summary`, used when `summary` is absent." }
+        metadata: { type: object, additionalProperties: true }
+        payload: { description: "Any JSON value, stored as-is." }
+        links:
+          type: array
+          maxItems: 20
+          items: { $ref: "#/components/schemas/Link" }
+
+    Subject:
+      type: object
+      description: The resource the event is about.
+      properties:
+        type: { type: string, maxLength: 200, examples: [experiment] }
+        id: { type: string, maxLength: 200, examples: [exp-001] }
+        name: { type: string, maxLength: 200 }
+
+    Outcome:
+      type: object
+      additionalProperties: true
+      properties:
+        status:
+          type: string
+          maxLength: 64
+          description: |
+            Kept verbatim (lower-cased) and classified:
+            success — success, succeeded, successful, passed, pass, ok, completed, complete, done, delivered, processed, resolved, merged, deployed, published, healthy;
+            failure — failed, failure, fail, error, errored, timeout, timed_out, crashed, rejected, undeliverable, dead_lettered, unhealthy, broken;
+            anything else — neutral.
+
+    Link:
+      type: object
+      required: [href]
+      properties:
+        rel: { type: string, description: "`report` also registers the link in the Report Center." }
+        href: { type: string, format: uri, description: "Absolute http(s) URL. `url` is accepted as an alias." }
+        title: { type: string, maxLength: 200 }
+        category: { type: string, maxLength: 64, description: "Report category; defaults to the event category." }
+        description: { type: string, maxLength: 1000 }
+
+    IngestResult:
+      type: object
+      required: [status, id, event_id, received_at]
+      properties:
+        status: { type: string, enum: [accepted, duplicate] }
+        id: { type: string, format: uuid, description: "Orbit's id of the stored event." }
+        event_id: { type: string, description: "The source's id (or the derived one)." }
+        received_at: { type: string, format: date-time }
+
+    BatchRequest:
+      type: object
+      required: [events]
+      properties:
+        events:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: { $ref: "#/components/schemas/EventEnvelope" }
+
+    BatchResult:
+      type: object
+      required: [accepted, duplicates, rejected, received_at, results]
+      properties:
+        accepted: { type: integer }
+        duplicates: { type: integer }
+        rejected: { type: integer }
+        received_at: { type: string, format: date-time }
+        results:
+          type: array
+          items:
+            type: object
+            required: [index, status]
+            properties:
+              index: { type: integer }
+              status: { type: string, enum: [accepted, duplicate, rejected] }
+              id: { type: string, format: uuid }
+              event_id: { type: string }
+              errors: { type: array, items: { $ref: "#/components/schemas/FieldError" } }
+
+    IntegrationType:
+      type: string
+      enum: [rest, webhook, sdk]
+
+    Credential:
+      type: object
+      required: [id, key_id, hint, created_at, last_used_at]
+      properties:
+        id: { type: string, format: uuid }
+        key_id: { type: string, description: "Public part of the key." }
+        hint: { type: string, description: "Masked key, e.g. `orb_ab12cd34ef56_••••••••wxyz`." }
+        created_at: { type: string, format: date-time }
+        last_used_at: { type: [string, "null"], format: date-time }
+        revoked_at: { type: [string, "null"], format: date-time }
+
+    IssuedCredential:
+      allOf:
+        - $ref: "#/components/schemas/Credential"
+        - type: object
+          required: [key]
+          properties:
+            key: { type: string, description: "The full key. Returned only once." }
+
+    Application:
+      type: object
+      required: [id, slug, name, description, icon_url, color, integration_type, status, is_demo, created_at, updated_at, total_events, rejected_events]
+      properties:
+        id: { type: string, format: uuid }
+        slug: { type: string, description: "Application identifier; the event `source`." }
+        name: { type: string }
+        description: { type: string }
+        icon_url: { type: string }
+        color: { type: string, description: "Hex color, or empty." }
+        integration_type: { $ref: "#/components/schemas/IntegrationType" }
+        status: { type: string, enum: [active, disconnected] }
+        is_demo: { type: boolean }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        connected_at: { type: [string, "null"], format: date-time }
+        disconnected_at: { type: [string, "null"], format: date-time }
+        last_event_at: { type: [string, "null"], format: date-time, description: "Last delivery attempt, accepted or not." }
+        last_accepted_at: { type: [string, "null"], format: date-time, description: "Last stored event." }
+        total_events: { type: integer }
+        rejected_events: { type: integer }
+        credential:
+          description: The active key, if any.
+          oneOf:
+            - $ref: "#/components/schemas/Credential"
+            - type: "null"
+
+    ApplicationCreate:
+      type: object
+      required: [name]
+      additionalProperties: false
+      properties:
+        name: { type: string, maxLength: 80 }
+        slug:
+          type: string
+          pattern: "^[a-z0-9][a-z0-9-]{1,62}$"
+          description: Defaults to a slug of the name. Cannot be changed later.
+        description: { type: string, maxLength: 500 }
+        icon_url: { type: string, format: uri, description: "http(s) URL or empty." }
+        color: { type: string, pattern: "^#[0-9a-fA-F]{6}$" }
+        integration_type: { $ref: "#/components/schemas/IntegrationType" }
+
+    ApplicationUpdate:
+      type: object
+      additionalProperties: false
+      properties:
+        name: { type: string, maxLength: 80 }
+        description: { type: string, maxLength: 500 }
+        icon_url: { type: string }
+        color: { type: string }
+        integration_type: { $ref: "#/components/schemas/IntegrationType" }
+
+    AppRef:
+      type: object
+      required: [id, slug, name, color, icon_url, is_demo]
+      properties:
+        id: { type: string, format: uuid }
+        slug: { type: string }
+        name: { type: string }
+        color: { type: string }
+        icon_url: { type: string }
+        is_demo: { type: boolean }
+
+    OutcomeClass:
+      type: [string, "null"]
+      enum: [success, failure, neutral, null]
+
+    Activity:
+      type: object
+      required: [id, event_id, application, source, event_type, category, schema_version, occurred_at, received_at, subject, outcome, summary, links, is_demo]
+      properties:
+        id: { type: string, format: uuid }
+        event_id: { type: string }
+        application: { $ref: "#/components/schemas/AppRef" }
+        source: { type: string }
+        event_type: { type: string }
+        category: { type: string }
+        schema_version: { type: string }
+        occurred_at: { type: string, format: date-time }
+        received_at: { type: string, format: date-time }
+        subject:
+          type: object
+          properties:
+            type: { type: [string, "null"] }
+            id: { type: [string, "null"] }
+            name: { type: [string, "null"] }
+        outcome:
+          type: object
+          properties:
+            status: { type: [string, "null"] }
+            class: { $ref: "#/components/schemas/OutcomeClass" }
+        summary: { type: [string, "null"] }
+        links: { type: array, items: { $ref: "#/components/schemas/Link" } }
+        is_demo: { type: boolean }
+
+    ActivityDetail:
+      allOf:
+        - $ref: "#/components/schemas/Activity"
+        - type: object
+          required: [metadata, payload, envelope]
+          properties:
+            metadata: { type: object }
+            payload: { description: "As sent." }
+            envelope: { type: object, description: "The original envelope, byte for byte." }
+
+    Facet:
+      type: object
+      required: [value, count]
+      properties:
+        value: { type: string, description: "`none` for events without the attribute." }
+        count: { type: integer }
+
+    Window:
+      type: object
+      required: [accepted, rejected, auth_failures, invalid_payloads, malformed, rate_limited, duplicates]
+      properties:
+        accepted: { type: integer }
+        rejected: { type: integer, description: "All failed deliveries: auth failures + invalid payloads + malformed + rate limited." }
+        auth_failures: { type: integer }
+        invalid_payloads: { type: integer }
+        malformed: { type: integer }
+        rate_limited: { type: integer }
+        duplicates: { type: integer }
+
+    HealthStatus:
+      type: string
+      enum: [healthy, degraded, failing, idle, awaiting, disconnected]
+      description: |
+        disconnected — keys revoked by a user;
+        failing — failed deliveries and no accepted event in the last hour;
+        awaiting — connected, nothing received yet;
+        degraded — some failed deliveries in the last 24 h;
+        idle — no accepted event for 7 days;
+        healthy — otherwise.
+
+    Health:
+      type: object
+      required: [application_id, slug, name, color, icon_url, integration_type, is_demo, connection_status, status, status_reason, total_events, rejected_events, last_1h, last_24h]
+      properties:
+        application_id: { type: string, format: uuid }
+        slug: { type: string }
+        name: { type: string }
+        color: { type: string }
+        icon_url: { type: string }
+        integration_type: { $ref: "#/components/schemas/IntegrationType" }
+        is_demo: { type: boolean }
+        connection_status: { type: string, enum: [active, disconnected] }
+        status: { $ref: "#/components/schemas/HealthStatus" }
+        status_reason: { type: string }
+        connected_at: { type: [string, "null"], format: date-time }
+        last_successful_event_at: { type: [string, "null"], format: date-time }
+        last_event_at: { type: [string, "null"], format: date-time }
+        total_events: { type: integer }
+        rejected_events: { type: integer }
+        last_1h: { $ref: "#/components/schemas/Window" }
+        last_24h: { $ref: "#/components/schemas/Window" }
+        last_error:
+          oneOf:
+            - $ref: "#/components/schemas/LogEntry"
+            - type: "null"
+
+    LogEntry:
+      type: object
+      description: One integration event.
+      required: [id, type, severity, message, details, occurred_at, is_demo]
+      properties:
+        id: { type: string, format: uuid }
+        application_id: { type: [string, "null"], format: uuid }
+        application_name: { type: [string, "null"] }
+        application_slug: { type: [string, "null"] }
+        application_color: { type: [string, "null"] }
+        type:
+          type: string
+          enum:
+            - integration.connected
+            - integration.disconnected
+            - credential.issued
+            - credential.rotated
+            - ingestion.first_event
+            - ingestion.rejected
+            - ingestion.auth_failed
+            - ingestion.duplicate
+            - ingestion.rate_limited
+            - ingestion.malformed
+        severity: { type: string, enum: [info, warning, error] }
+        message: { type: string }
+        details: { type: object, description: "E.g. field errors and a payload preview for rejected events." }
+        occurred_at: { type: string, format: date-time }
+        is_demo: { type: boolean }
+
+    Range:
+      type: object
+      required: [name, bucket, from, to]
+      properties:
+        name: { type: string, enum: ["24h", "7d", "30d", "90d"] }
+        bucket: { type: string, examples: ["1 hour", "6 hours", "1 day"] }
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+
+    Point:
+      type: object
+      required: [t, total, success, failure, neutral, none]
+      properties:
+        t: { type: string, format: date-time, description: "Bucket start (UTC)." }
+        total: { type: integer }
+        success: { type: integer }
+        failure: { type: integer }
+        neutral: { type: integer }
+        none: { type: integer, description: "Events without an outcome." }
+
+    IngestPoint:
+      type: object
+      required: [t, accepted, rejected]
+      properties:
+        t: { type: string, format: date-time }
+        accepted: { type: integer }
+        rejected: { type: integer }
+
+    Bucket:
+      type: object
+      required: [key, count, success, failure]
+      properties:
+        key: { type: string }
+        count: { type: integer }
+        success: { type: integer }
+        failure: { type: integer }
+
+    Totals:
+      type: object
+      required: [events, success, failure, with_outcome]
+      properties:
+        events: { type: integer }
+        success: { type: integer }
+        failure: { type: integer }
+        with_outcome: { type: integer, description: "Events that reported an outcome; the base for success rates." }
+
+    AppStat:
+      type: object
+      required: [id, slug, name, color, icon_url, is_demo, status, events, success, failure, with_outcome, rejected]
+      properties:
+        id: { type: string, format: uuid }
+        slug: { type: string }
+        name: { type: string }
+        color: { type: string }
+        icon_url: { type: string }
+        is_demo: { type: boolean }
+        status: { type: string, enum: [active, disconnected] }
+        events: { type: integer }
+        success: { type: integer }
+        failure: { type: integer }
+        with_outcome: { type: integer }
+        rejected: { type: integer }
+        last_event_at: { type: [string, "null"], format: date-time }
+
+    Overview:
+      type: object
+      required: [range, applications, events, rejected_last_24h, trend, top_applications]
+      properties:
+        range: { $ref: "#/components/schemas/Range" }
+        applications:
+          type: object
+          required: [registered, active, health]
+          properties:
+            registered: { type: integer }
+            active: { type: integer }
+            health:
+              type: object
+              additionalProperties: { type: integer }
+        events:
+          type: object
+          required: [all_time, in_range, previous_range]
+          properties:
+            all_time: { $ref: "#/components/schemas/Totals" }
+            in_range: { $ref: "#/components/schemas/Totals" }
+            previous_range: { $ref: "#/components/schemas/Totals" }
+        rejected_last_24h: { type: integer }
+        trend: { type: array, items: { $ref: "#/components/schemas/Point" } }
+        top_applications: { type: array, items: { $ref: "#/components/schemas/AppStat" }, maxItems: 6 }
+
+    ActivityAnalytics:
+      type: object
+      required: [range, totals, trend, categories, event_types, outcomes, ingestion]
+      properties:
+        range: { $ref: "#/components/schemas/Range" }
+        totals: { $ref: "#/components/schemas/Totals" }
+        trend: { type: array, items: { $ref: "#/components/schemas/Point" } }
+        categories: { type: array, items: { $ref: "#/components/schemas/Bucket" } }
+        event_types: { type: array, items: { $ref: "#/components/schemas/Bucket" } }
+        outcomes: { type: array, items: { $ref: "#/components/schemas/Bucket" } }
+        ingestion: { type: array, items: { $ref: "#/components/schemas/IngestPoint" } }
+
+    Report:
+      type: object
+      required: [id, title, category, description, url, created_at, is_demo, application, event]
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        category: { type: string }
+        description: { type: string }
+        url: { type: string, format: uri, description: "Where the report lives. Orbit does not copy it." }
+        created_at: { type: string, format: date-time }
+        is_demo: { type: boolean }
+        application:
+          type: object
+          required: [id, slug, name, color]
+          properties:
+            id: { type: string, format: uuid }
+            slug: { type: string }
+            name: { type: string }
+            color: { type: string }
+        event:
+          description: The event that registered the report.
+          oneOf:
+            - type: object
+              required: [id, event_type, outcome_class, summary]
+              properties:
+                id: { type: string, format: uuid }
+                event_type: { type: string }
+                outcome_class: { $ref: "#/components/schemas/OutcomeClass" }
+                summary: { type: [string, "null"] }
+            - type: "null"
+
+    User:
+      type: object
+      required: [id, email, name, workspace_id, workspace_name]
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string, format: email }
+        name: { type: string }
+        workspace_id: { type: string, format: uuid }
+        workspace_name: { type: string }
+
+    AuditLog:
+      type: object
+      required: [id, actor_email, action, target_type, target_id, target_name, details, ip, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        actor_email: { type: string }
+        action: { type: string, examples: [application.created, application.credential_regenerated, demo.loaded] }
+        target_type: { type: string }
+        target_id: { type: string }
+        target_name: { type: string }
+        details: { type: object }
+        ip: { type: string }
+        created_at: { type: string, format: date-time }
+
+    DemoStatus:
+      type: object
+      required: [present, applications, events]
+      properties:
+        present: { type: boolean }
+        applications: { type: integer }
+        events: { type: integer }
+
+    PublicConfig:
+      type: object
+      required: [allow_signup, public_url, limits]
+      properties:
+        allow_signup: { type: boolean }
+        public_url: { type: string }
+        limits:
+          type: object
+          required: [max_event_bytes, max_batch_bytes, max_batch_size]
+          properties:
+            max_event_bytes: { type: integer }
+            max_batch_bytes: { type: integer }
+            max_batch_size: { type: integer }

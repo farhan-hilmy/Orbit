@@ -1,0 +1,68 @@
+site_name: Orbit
+site_description: A new way of connectivity. One place for the activity of all your applications.
+site_url: https://farhan-hilmy.github.io/Orbit/
+repo_url: https://github.com/farhan-hilmy/Orbit
+repo_name: farhan-hilmy/Orbit
+edit_uri: edit/main/docs/
+
+nav:
+  - Home: index.md
+  - Getting started: getting-started.md
+  - Concepts: concepts.md
+  - Connect an application:
+      - Event envelope: envelope.md
+      - Sending events: sending-events.md
+      - Go SDK: sdk-go.md
+      - Integration health: integration-health.md
+  - Integrations:
+      - Entropy: integrations/entropy.md
+  - Operations:
+      - Deployment & configuration: deployment.md
+  - Reference:
+      - REST API: api.md
+      - Contributing: contributing.md
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - search.highlight
+    - content.code.copy
+    - content.action.edit
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      toggle:
+        icon: material/weather-night
+        name: Dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      toggle:
+        icon: material/weather-sunny
+        name: Light mode
+
+plugins:
+  - search
+  - swagger-ui-tag
+
+markdown_extensions:
+  - admonition
+  - tables
+  - attr_list
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.superfences
+
+# Broken links and anchors fail the build (mkdocs build --strict).
+validation:
+  links:
+    anchors: warn
+
+# Build inputs, not pages.
+exclude_docs: |
+  requirements.txt

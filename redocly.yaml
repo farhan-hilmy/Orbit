@@ -1,0 +1,6 @@
+# Lint rules for docs/openapi.yaml (npx @redocly/cli lint docs/openapi.yaml).
+extends:
+  - recommended
+rules:
+  # Orbit is self-hosted: the documented server is the local default.
+  no-server-example.com: off
