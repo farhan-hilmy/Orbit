@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+
+# build output
+backend/orbit
+backend/orbit.exe
+web/node_modules
+web/dist
+
+# local tooling
+.playwright-mcp/
+*.log
