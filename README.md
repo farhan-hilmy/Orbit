@@ -40,7 +40,7 @@ Ports and the public URL come from `.env` (see `.env.example`).
 backend/               Go API (net/http, pgx, slog) + PostgreSQL migrations
 web/                   React + TypeScript UI (Vite)
 sdk/go/                Go SDK
-integrations/entropy/  Entropy → Orbit forwarder, the first real integration
+integrations/          example integrations: Entropy and Synapse (pollers), Clockwork (webhook relay)
 docs/                  documentation site (MkDocs) and openapi.yaml
 ```
 

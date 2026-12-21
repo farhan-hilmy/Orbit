@@ -76,4 +76,6 @@ system that has an API but cannot send events itself:
    system's own ids**.
 3. Send in batches, and log rejected items.
 
-Nothing in Orbit has to change to add the next application.
+Nothing in Orbit has to change to add the next application. The
+[Synapse](synapse.md) forwarder follows the same pattern. For a system that
+can send webhooks, see [Clockwork](clockwork.md).

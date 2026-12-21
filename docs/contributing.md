@@ -14,6 +14,7 @@ cd web && npm install && npm run dev   # UI on :5173, proxies /api to :8080
 
 ```bash
 cd backend && go test ./...            # envelope rules; OpenAPI spec matches the routes
+cd integrations/synapse && go test ./...    # likewise integrations/clockwork
 bash scripts/smoke-test.sh             # end-to-end against a running instance (ORBIT_URL=…)
 cd web && npm run typecheck
 ```
@@ -36,7 +37,7 @@ backend/
     db/migrations/      schema
 web/                    React + TypeScript UI (Vite)
 sdk/go/                 Go SDK
-integrations/entropy/   Entropy forwarder
+integrations/           example integrations: entropy and synapse (pollers), clockwork (webhook relay)
 docs/                   this site, and openapi.yaml
 ```
 

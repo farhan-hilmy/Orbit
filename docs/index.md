@@ -45,7 +45,7 @@ replacement for observability or log management, or an integration orchestrator.
 | understand applications, events and the two kinds of activity | [Concepts](concepts.md) |
 | connect your application | [Event envelope](envelope.md) and [Sending events](sending-events.md) |
 | send events from Go | [Go SDK](sdk-go.md) |
-| see a complete integration | [Entropy](integrations/entropy.md) |
+| see a complete integration | [Entropy](integrations/entropy.md) and [Synapse](integrations/synapse.md) (polling an API), [Clockwork](integrations/clockwork.md) (signed webhooks) |
 | find out why deliveries fail | [Integration health](integration-health.md) |
 | call the API | [REST API](api.md) |
 | deploy and configure Orbit | [Deployment & configuration](deployment.md) |

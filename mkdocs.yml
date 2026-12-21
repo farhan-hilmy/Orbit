@@ -15,7 +15,9 @@ nav:
       - Go SDK: sdk-go.md
       - Integration health: integration-health.md
   - Integrations:
-      - Entropy: integrations/entropy.md
+      - Entropy (polling): integrations/entropy.md
+      - Synapse (polling): integrations/synapse.md
+      - Clockwork (webhooks): integrations/clockwork.md
   - Operations:
       - Deployment & configuration: deployment.md
   - Reference:
