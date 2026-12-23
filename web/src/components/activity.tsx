@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { ExternalLink, FileText, Link2 } from "lucide-react";
-import { api, type Activity } from "../lib/api";
+import { api, type Activity, type Application } from "../lib/api";
 import { useQuery } from "../lib/hooks";
 import { delay, fmtDateTime, timeAgo } from "../lib/format";
 import { AppRefView, CopyButton, ErrorState, JsonView, OutcomeBadge, OutcomeIcon, SkeletonRows, Tabs } from "./ui";
@@ -57,13 +57,24 @@ export function ActivityRow({ a, selected, onSelect, compact }: { a: Activity; s
 
 type DetailResponse = { data: Activity; related: Activity[]; reports: { id: string; title: string; url: string }[] };
 
+// metadata.targets: the systems an activity is about (e.g. the services an
+// Entropy experiment broke), as a list of names.
+function metaTargets(metadata: unknown): string[] {
+  if (!metadata || typeof metadata !== "object") return [];
+  const t = (metadata as Record<string, unknown>).targets;
+  if (typeof t === "string") return [t];
+  return Array.isArray(t) ? t.filter((x): x is string => typeof x === "string" && x !== "").slice(0, 20) : [];
+}
+
 export function ActivityDetail({ id, onNavigate }: { id: string; onNavigate?: (id: string) => void }) {
   const q = useQuery(`activity:${id}`, () => api.get<DetailResponse>(`/activities/${id}`));
+  const apps = useQuery("apps", () => api.get<{ data: Application[] }>("/applications"));
   const [tab, setTab] = useState<"payload" | "metadata" | "envelope">("payload");
 
   if (q.error) return <ErrorState error={q.error} onRetry={q.reload} />;
   if (!q.data || q.data.data.id !== id) return <SkeletonRows rows={8} />;
   const { data: a, related, reports } = q.data;
+  const targets = metaTargets(a.metadata);
 
   return (
     <div>
@@ -123,6 +134,30 @@ export function ActivityDetail({ id, onNavigate }: { id: string; onNavigate?: (i
             <span className="faint">None</span>
           )}
         </dd>
+        {targets.length > 0 && (
+          <>
+            <dt>Targets</dt>
+            <dd className="stack" style={{ gap: 4 }}>
+              {targets.map((t) => {
+                // A target named like a connected application links to it.
+                const app = apps.data?.data.find((x) => x.slug === t);
+                return (
+                  <span key={t} className="row-wrap" style={{ gap: 8 }}>
+                    <span className="mono">{t}</span>
+                    {app && (
+                      <Link to={`/activity?application=${app.id}`} style={{ fontSize: 12 }}>
+                        {app.name}'s activity
+                      </Link>
+                    )}
+                    <Link to={`/activity?meta.targets=${encodeURIComponent(t)}`} style={{ fontSize: 12 }}>
+                      Everything targeting {t}
+                    </Link>
+                  </span>
+                );
+              })}
+            </dd>
+          </>
+        )}
         <dt>Orbit ID</dt>
         <dd className="mono faint">{a.id}</dd>
       </dl>

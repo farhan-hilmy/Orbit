@@ -6,6 +6,10 @@
 //	experiment.started    when a run is seen running
 //	experiment.completed  when a run has finished, with the verdict as outcome
 //
+// Both name the run's target: the services that use a dependency the
+// experiment breaks. They are in the summary, so the feed's search finds
+// them, and in metadata.targets, so meta.targets=<service> filters on them.
+//
 // Event ids are derived from Entropy's run ids, so the bridge can be restarted
 // or re-run at any time: Orbit stores each run once and reports the rest as
 // duplicates. Nothing in Orbit's core knows about Entropy.
@@ -23,8 +27,10 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"orbit/sdk/orbit"
 )
@@ -39,6 +45,93 @@ type run struct {
 	StartedAt  time.Time `json:"startedAt"`
 	EndedAt    time.Time `json:"endedAt"`
 	RerunOf    string    `json:"rerunOf"`
+}
+
+// snapshot is the part of GET /api/runs/{id} that says what a run broke and
+// which services it was about: the experiment, the services and the
+// dependencies as they were when the run started.
+type snapshot struct {
+	Experiment struct {
+		Faults []struct {
+			Dependency  string `json:"dependency"`
+			Type        string `json:"type"`
+			DurationSec int    `json:"durationSec"`
+		} `json:"faults"`
+		Triggers []struct {
+			Service string `json:"service"`
+			Command string `json:"command"` // "<service>/<command>"
+		} `json:"triggers"`
+		Assertions []struct {
+			Service string `json:"service"`
+		} `json:"assertions"`
+	} `json:"experiment"`
+	Services map[string]struct {
+		Uses []string `json:"uses"`
+	} `json:"services"`
+	Dependencies map[string]struct {
+		Kind string `json:"kind"`
+	} `json:"dependencies"`
+}
+
+// fault is one fault of a run, as sent in metadata.faults.
+type fault struct {
+	Dependency  string `json:"dependency"`
+	Kind        string `json:"kind,omitempty"`
+	Type        string `json:"type"`
+	DurationSec int    `json:"duration_sec,omitempty"`
+}
+
+// target says what a run was about: the services it targets and the faults
+// it applies. A service is a target when it uses a dependency the experiment
+// breaks; when none does, the services the experiment calls are.
+func (s snapshot) target() (services []string, faults []fault) {
+	broken := map[string]bool{}
+	for _, f := range s.Experiment.Faults {
+		broken[f.Dependency] = true
+		faults = append(faults, fault{
+			Dependency: f.Dependency, Kind: s.Dependencies[f.Dependency].Kind,
+			Type: f.Type, DurationSec: f.DurationSec,
+		})
+	}
+	for name, svc := range s.Services {
+		if slices.ContainsFunc(svc.Uses, func(d string) bool { return broken[d] }) {
+			services = append(services, name)
+		}
+	}
+	if len(services) == 0 {
+		add := func(name string) {
+			if name != "" && !slices.Contains(services, name) {
+				services = append(services, name)
+			}
+		}
+		for _, t := range s.Experiment.Triggers {
+			add(t.Service)
+			svc, _, _ := strings.Cut(t.Command, "/")
+			add(svc)
+		}
+		for _, a := range s.Experiment.Assertions {
+			add(a.Service)
+		}
+	}
+	slices.Sort(services)
+	return services, faults
+}
+
+// describe reads faults as text: "clockwork-postgres (postgres) outage for 30 s".
+func describe(faults []fault) string {
+	parts := make([]string, 0, len(faults))
+	for _, f := range faults {
+		p := f.Dependency
+		if f.Kind != "" {
+			p += " (" + f.Kind + ")"
+		}
+		p += " " + f.Type
+		if f.DurationSec > 0 {
+			p += fmt.Sprintf(" for %d s", f.DurationSec)
+		}
+		parts = append(parts, p)
+	}
+	return strings.Join(parts, ", ")
 }
 
 func main() {
@@ -97,7 +190,17 @@ func (b *bridge) sync(ctx context.Context) error {
 	}
 	var events []orbit.Event
 	for _, r := range runs {
-		for _, e := range b.toEvents(ctx, r) {
+		if !b.pending(r) {
+			continue
+		}
+		// The detailed run names the target and is the payload of the
+		// completed event; without it the events go out without them.
+		var detail json.RawMessage
+		if err := b.getJSON(ctx, "/api/runs/"+r.ID, &detail); err != nil {
+			b.log.Warn("run details unavailable; sending without target", "run_id", r.ID, "err", err)
+			detail = nil
+		}
+		for _, e := range b.toEvents(r, detail) {
 			if !b.sent[e.ID] {
 				events = append(events, e)
 			}
@@ -121,42 +224,71 @@ func (b *bridge) sync(ctx context.Context) error {
 	return nil
 }
 
-func (b *bridge) toEvents(ctx context.Context, r run) []orbit.Event {
+func startedID(r run) string   { return "entropy-run-" + r.ID + "-started" }
+func completedID(r run) string { return "entropy-run-" + r.ID }
+
+func finished(r run) bool { return r.State == "done" && !r.EndedAt.IsZero() }
+
+// pending reports whether r still has an event this process hasn't sent.
+func (b *bridge) pending(r run) bool {
+	return (!r.StartedAt.IsZero() && !b.sent[startedID(r)]) || (finished(r) && !b.sent[completedID(r)])
+}
+
+// toEvents maps a run to its events. detail is GET /api/runs/{id}, or nil.
+func (b *bridge) toEvents(r run, detail json.RawMessage) []orbit.Event {
 	subject := &orbit.Subject{Type: "experiment", ID: r.Experiment, Name: r.Experiment}
 	meta := map[string]any{"run_id": r.ID, "experiment_version": r.Version, "entropy_url": b.entropy}
 	if r.RerunOf != "" {
 		meta["rerun_of"] = r.RerunOf
 	}
+	var against, faultText string
+	if detail != nil {
+		var d struct {
+			Snapshot snapshot `json:"snapshot"`
+		}
+		if json.Unmarshal(detail, &d) == nil {
+			targets, faults := d.Snapshot.target()
+			if len(targets) > 0 {
+				meta["targets"] = targets
+				against = " against " + strings.Join(targets, ", ")
+			}
+			if len(faults) > 0 {
+				meta["faults"] = faults
+				faultText = describe(faults)
+			}
+		}
+	}
 	runURL := b.entropy + "/runs/" + r.ID
 	var out []orbit.Event
 	if !r.StartedAt.IsZero() {
+		summary := fmt.Sprintf("Experiment %s v%d started%s", r.Experiment, r.Version, against)
+		if faultText != "" {
+			summary += ": " + faultText
+		}
 		out = append(out, orbit.Event{
-			ID: "entropy-run-" + r.ID + "-started", Type: "experiment.started", SchemaVersion: "1.0",
+			ID: startedID(r), Type: "experiment.started", SchemaVersion: "1.0",
 			OccurredAt: r.StartedAt, Subject: subject, Metadata: meta,
-			Summary: fmt.Sprintf("Experiment %s v%d started", r.Experiment, r.Version),
+			Summary: truncate(summary),
 			Payload: r,
 			Links:   []orbit.Link{{Rel: "run", Href: runURL, Title: "Run " + r.ID}},
 		})
 	}
-	if r.State != "done" || r.EndedAt.IsZero() {
+	if !finished(r) {
 		return out
 	}
-	summary := fmt.Sprintf("Experiment %s v%d: %s", r.Experiment, r.Version, r.Verdict)
+	summary := fmt.Sprintf("Experiment %s v%d%s: %s", r.Experiment, r.Version, against, r.Verdict)
 	if r.Reason != "" {
 		summary += " — " + r.Reason
 	}
-	if len(summary) > 900 {
-		summary = summary[:900] + "…"
-	}
+	summary = truncate(summary)
 	// The detailed run (experiment snapshot, assertions, timeline) is the
-	// payload; fall back to the summary record if it cannot be fetched.
+	// payload; fall back to the summary record if it is missing or too big.
 	var payload any = r
-	var detail json.RawMessage
-	if err := b.getJSON(ctx, "/api/runs/"+r.ID, &detail); err == nil && len(detail) < 200<<10 {
+	if detail != nil && len(detail) < 200<<10 {
 		payload = detail
 	}
 	out = append(out, orbit.Event{
-		ID: "entropy-run-" + r.ID, Type: "experiment.completed", SchemaVersion: "1.0",
+		ID: completedID(r), Type: "experiment.completed", SchemaVersion: "1.0",
 		OccurredAt: r.EndedAt, Subject: subject, Metadata: meta, Summary: summary,
 		Outcome: &orbit.Outcome{Status: r.Verdict, DurationMs: r.EndedAt.Sub(r.StartedAt).Milliseconds()},
 		Payload: payload,
@@ -182,6 +314,19 @@ func (b *bridge) getJSON(ctx context.Context, path string, out any) error {
 		return fmt.Errorf("GET %s: %s", path, res.Status)
 	}
 	return json.NewDecoder(res.Body).Decode(out)
+}
+
+// truncate keeps a summary within Orbit's limit without splitting a character.
+func truncate(s string) string {
+	const limit = 900
+	if len(s) <= limit {
+		return s
+	}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "…"
 }
 
 func envOr(k, d string) string {

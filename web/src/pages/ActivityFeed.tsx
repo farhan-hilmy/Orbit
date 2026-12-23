@@ -116,6 +116,8 @@ export function ActivityFeedPage() {
     if (p) return new Date(Date.now() - p.hours * 3600e3).toISOString().replace(/\.\d+Z$/, "Z");
     return fromParam ? new Date(fromParam).toISOString().replace(/\.\d+Z$/, "Z") : "";
   }, [range, fromParam]);
+  // meta.<key>=<value>: match a metadata field, e.g. meta.targets=clockwork.
+  const metaFilters = [...new Set([...sp.keys()].filter((k) => k.startsWith("meta.")))].map((k) => [k, sp.get(k) ?? ""] as const);
   const to = toParam ? new Date(new Date(toParam).getTime() + 864e5).toISOString().replace(/\.\d+Z$/, "Z") : "";
 
   const filterQS = qs({
@@ -125,6 +127,7 @@ export function ActivityFeedPage() {
     event_type: list("event_type"),
     outcome: list("outcome"),
     subject_id: sp.get("subject_id"),
+    ...Object.fromEntries(metaFilters),
     from,
     to,
     demo: demo === "exclude" ? "exclude" : undefined,
@@ -188,6 +191,7 @@ export function ActivityFeedPage() {
   list("event_type").forEach((t) => chips.push({ key: "t" + t, label: t, clear: () => update("event_type", list("event_type").filter((x) => x !== t)) }));
   list("outcome").forEach((o) => chips.push({ key: "o" + o, label: `outcome: ${OUTCOMES.find((x) => x.value === o)?.label ?? o}`, clear: () => update("outcome", list("outcome").filter((x) => x !== o)) }));
   if (sp.get("subject_id")) chips.push({ key: "s", label: `resource: ${sp.get("subject_id")}`, clear: () => update("subject_id", null) });
+  metaFilters.forEach(([k, v]) => chips.push({ key: k, label: `${k.slice("meta.".length)}: ${v}`, clear: () => update(k, null) }));
   if (sp.get("q")) chips.push({ key: "q", label: `“${sp.get("q")}”`, clear: () => { setSearch(""); update("q", null); } });
   if (range) chips.push({ key: "r", label: PRESETS.find((p) => p.value === range)?.label ?? range, clear: () => update("range", null) });
   if (fromParam || toParam) chips.push({ key: "d", label: `${fromParam || "…"} → ${toParam || "now"}`, clear: () => { const n = new URLSearchParams(sp); n.delete("from"); n.delete("to"); setSp(n, { replace: true }); } });

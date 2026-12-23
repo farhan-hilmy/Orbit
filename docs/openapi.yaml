@@ -358,6 +358,11 @@ paths:
         Application activity from every application, ordered by `occurred_at`
         (newest first). List filters may repeat or be comma separated.
         Page with `next_cursor`.
+
+        Any metadata field can be a filter: `meta.<key>=<value>` matches
+        events whose `metadata.<key>` is that value, or a list that contains
+        it. Keys use letters, digits and underscores; up to 5 such filters,
+        all of which must match. `meta.targets` below is one example.
       security: [{ session: [] }]
       parameters:
         - $ref: "#/components/parameters/ApplicationFilter"
@@ -374,6 +379,10 @@ paths:
           description: Keyword search over event type, summary and subject (word prefixes), or an exact event id / subject id.
           schema: { type: string, maxLength: 200 }
         - { name: subject_id, in: query, schema: { type: string }, description: "Events about this related resource." }
+        - name: meta.targets
+          in: query
+          description: "A metadata filter (`meta.<key>`): here, events whose `metadata.targets` is or contains this value, such as Entropy runs against a service."
+          schema: { type: string, maxLength: 200, examples: ["clockwork"] }
         - $ref: "#/components/parameters/Demo"
         - { name: cursor, in: query, schema: { type: string }, description: "`next_cursor` of the previous page." }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }

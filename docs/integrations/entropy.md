@@ -28,16 +28,51 @@ For a finished run:
   and the others as neutral.
 - **subject**: the experiment (`{"type": "experiment", "id": "<name>"}`), so
   every run of one experiment is grouped as related activity.
-- **summary**: experiment, version, verdict and Entropy's reason.
+- **summary**: experiment, version, target, verdict and Entropy's reason:
+  `Experiment postgres-outage-clockwork v1 against clockwork: passed — all assertions hold`.
 - **payload**: the full run from `GET /api/runs/{id}`: experiment snapshot,
   assertions, timeline.
 - **links**: the run page in Entropy, as a `report` link. It appears in the
   Report Center.
-- **metadata**: run id, experiment version, re-run of.
+- **metadata**: run id, experiment version, re-run of, `targets` and `faults`
+  (below).
 
 The ids come from Entropy's run ids, so the forwarder can be stopped, restarted
 or re-run from the beginning at any time. Orbit stores each run once and
 reports the rest as duplicates.
+
+## The target of a run
+
+Both events say which services the run was about. The forwarder reads this
+from the run's snapshot. A service is a **target** when it uses a dependency
+the experiment breaks. If no service uses one, as with a fault on an external
+API, the services the experiment calls are the targets instead.
+
+```json
+"metadata": {
+  "targets": ["clockwork"],
+  "faults": [{ "dependency": "clockwork-postgres", "kind": "postgres", "type": "outage", "duration_sec": 30 }]
+}
+```
+
+The started event's summary also names the faults: `Experiment
+postgres-outage-clockwork v1 started against clockwork: clockwork-postgres
+(postgres) outage for 30 s`.
+
+In Orbit, this gives you:
+
+- **Search**: type `clockwork` in the feed's search box to find the runs
+  against Clockwork, next to Clockwork's own activity.
+- **A filter**: `meta.targets=clockwork` (in the feed's URL or the API) returns
+  exactly the runs against Clockwork.
+- **Links in the detail view**: a run lists its targets. Each target links to
+  everything that targets it and, when an application in Orbit has the same
+  identifier as the Entropy service, to that application's activity.
+
+So name the Orbit application after the Entropy service (`clockwork` and
+`clockwork`), and a run against Clockwork leads straight to what Clockwork
+reported during the run. See [Metadata](../envelope.md#metadata) for the
+convention.
 
 ## Set up
 

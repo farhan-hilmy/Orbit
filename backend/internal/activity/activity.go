@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -92,7 +93,16 @@ type Filter struct {
 	Query        string
 	Demo         string // include (default) | exclude | only
 	SubjectID    string
+	Meta         []MetaMatch // meta.<key>=<value>; all must match
 }
+
+// MetaMatch matches events whose metadata[Key] equals Value, or is a list
+// that contains Value.
+type MetaMatch struct{ Key, Value string }
+
+var metaKeyRe = regexp.MustCompile(`^[A-Za-z0-9_]{1,64}$`)
+
+const maxMetaFilters = 5
 
 // ParseFilter reads filters from query parameters. List values may repeat or
 // be comma separated.
@@ -136,6 +146,31 @@ func ParseFilter(r *http.Request) (Filter, error) {
 	if len(f.Query) > 200 {
 		f.Query = f.Query[:200]
 	}
+	for param, values := range q {
+		key, ok := strings.CutPrefix(param, "meta.")
+		if !ok {
+			continue
+		}
+		if !metaKeyRe.MatchString(key) {
+			return f, httpx.BadRequest("meta filters look like meta.<key>=<value>, with a key of letters, digits and underscores")
+		}
+		for _, v := range values {
+			if v = strings.TrimSpace(v); v == "" || len(v) > 200 {
+				return f, httpx.BadRequest("meta." + key + " needs a value of at most 200 characters")
+			}
+			f.Meta = append(f.Meta, MetaMatch{Key: key, Value: v})
+		}
+	}
+	if len(f.Meta) > maxMetaFilters {
+		return f, httpx.BadRequest(fmt.Sprintf("at most %d meta filters", maxMetaFilters))
+	}
+	// Query parameters come from a map: sort so the SQL (and its plan) is stable.
+	sort.Slice(f.Meta, func(i, j int) bool {
+		if f.Meta[i].Key != f.Meta[j].Key {
+			return f.Meta[i].Key < f.Meta[j].Key
+		}
+		return f.Meta[i].Value < f.Meta[j].Value
+	})
 	return f, nil
 }
 
@@ -185,6 +220,13 @@ func (f Filter) Where(workspaceID string, args *[]any) string {
 	}
 	if f.SubjectID != "" {
 		conds = append(conds, "e.subject_id = "+add(f.SubjectID))
+	}
+	for _, m := range f.Meta {
+		// A string equal to the value, a list containing it (jsonb @> treats a
+		// scalar as contained in an array that holds it), or a number or
+		// boolean whose text is the value.
+		k, v := add(m.Key), add(m.Value)
+		conds = append(conds, "((e.metadata -> "+k+"::text) @> to_jsonb("+v+"::text) OR e.metadata ->> "+k+"::text = "+v+")")
 	}
 	if f.Query != "" {
 		p := add(f.Query)
